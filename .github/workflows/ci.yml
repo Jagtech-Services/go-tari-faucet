@@ -8,6 +8,20 @@ name: CI
 jobs:
   build-test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: tari_faucet_test
+          POSTGRES_PASSWORD: faucet-ci
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U postgres -d tari_faucet_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -19,6 +33,17 @@ jobs:
         run: go vet ./...
       - name: Format check
         run: |
-          diff <(gofmt -l .) <(printf '')
-      - name: Test
-        run: go test ./...
+          files=$(gofmt -l .)
+          if [ -n "$files" ]; then
+            printf '%s\n' "$files"
+            exit 1
+          fi
+      - name: Test with PostgreSQL
+        # Each test creates a temporary schema in this job's database.
+        env:
+          FAUCET_TEST_DSN: postgres://postgres:faucet-ci@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/tari_faucet_test?sslmode=disable
+        run: go test -count=1 -p 1 -v ./...
+      - name: Race detector with PostgreSQL
+        env:
+          FAUCET_TEST_DSN: postgres://postgres:faucet-ci@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/tari_faucet_test?sslmode=disable
+        run: go test -race -count=1 -p 1 -v ./...
