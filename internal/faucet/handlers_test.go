@@ -63,7 +63,7 @@ func TestHandler_Index_RendersWalletBalance(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200, body: %s", rec.Code, rec.Body.String())
 	}
-	if !strings.Contains(rec.Body.String(), "1.234567 XTM") {
+	if !strings.Contains(rec.Body.String(), "1.234567 tXTM") {
 		t.Fatalf("expected the formatted XTM balance in the response body, got: %s", rec.Body.String())
 	}
 }
@@ -281,7 +281,7 @@ func TestHandler_Request_RateLimitedReturns429(t *testing.T) {
 // TestHandler_Request_SuccessShowsRealStatusCacheBalance guards against the
 // regression where Request's indexData{} literals never set
 // FaucetBalance/FaucetBalanceErr, so every /request response rendered the
-// zero value ("0 XTM (spendable)") regardless of the real cached wallet
+// zero value ("0 tXTM (spendable)") regardless of the real cached wallet
 // balance. renderIndex must populate it from StatusCache on every call
 // site, including this one.
 func TestHandler_Request_SuccessShowsRealStatusCacheBalance(t *testing.T) {
@@ -303,10 +303,10 @@ func TestHandler_Request_SuccessShowsRealStatusCacheBalance(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200, body: %s", rec.Code, rec.Body.String())
 	}
-	if !strings.Contains(rec.Body.String(), "1.234567 XTM") {
-		t.Fatalf("expected the real cached balance (1.234567 XTM) in the response body, got: %s", rec.Body.String())
+	if !strings.Contains(rec.Body.String(), "1.234567 tXTM") {
+		t.Fatalf("expected the real cached balance (1.234567 tXTM) in the response body, got: %s", rec.Body.String())
 	}
-	if strings.Contains(rec.Body.String(), "0 XTM (spendable)") {
+	if strings.Contains(rec.Body.String(), "0 tXTM (spendable)") {
 		t.Fatalf("response body still shows the zero-value balance instead of the real cached one: %s", rec.Body.String())
 	}
 }
@@ -341,10 +341,10 @@ func TestHandler_Request_RateLimitedShowsRealStatusCacheBalance(t *testing.T) {
 	if rec.Code != http.StatusTooManyRequests {
 		t.Fatalf("status = %d, want 429, body: %s", rec.Code, rec.Body.String())
 	}
-	if !strings.Contains(rec.Body.String(), "9.876543 XTM") {
-		t.Fatalf("expected the real cached balance (9.876543 XTM) in the response body, got: %s", rec.Body.String())
+	if !strings.Contains(rec.Body.String(), "9.876543 tXTM") {
+		t.Fatalf("expected the real cached balance (9.876543 tXTM) in the response body, got: %s", rec.Body.String())
 	}
-	if strings.Contains(rec.Body.String(), "0 XTM (spendable)") {
+	if strings.Contains(rec.Body.String(), "0 tXTM (spendable)") {
 		t.Fatalf("response body still shows the zero-value balance instead of the real cached one: %s", rec.Body.String())
 	}
 }
@@ -1044,7 +1044,7 @@ func TestHandler_Index_IntroParagraph_MaxDispenseAmountOff(t *testing.T) {
 
 // TestHandler_Index_IntroParagraph_MaxDispenseAmountOn covers that when
 // MaxDispenseAmount > DispenseAmount, the intro paragraph communicates
-// the random range using formatXTM for both bounds, rather than implying
+// the random range using formatAmount for both bounds, rather than implying
 // (or omitting, as today's fixed-amount copy does) a single fixed
 // amount.
 func TestHandler_Index_IntroParagraph_MaxDispenseAmountOn(t *testing.T) {
@@ -1075,7 +1075,7 @@ func TestHandler_Index_IntroParagraph_MaxDispenseAmountOn(t *testing.T) {
 		t.Fatalf("expected the intro paragraph to mention %q, got: %s", wantRangeText, body)
 	}
 	// Regression guard: each xtm-templated bound already appends its own
-	// " XTM" suffix (see formatXTM), so the sentence must not also carry
+	// " XTM" suffix (see formatAmount), so the sentence must not also carry
 	// a redundant trailing ticker literal -- that bug previously rendered
 	// "...10 XTM XTM." A plain substring check on wantRangeText above
 	// passes either way (it's a prefix of the buggy text too), so assert
@@ -1086,5 +1086,58 @@ func TestHandler_Index_IntroParagraph_MaxDispenseAmountOn(t *testing.T) {
 	const wantExactSentence = "random amount between 1 XTM and 10 XTM."
 	if !strings.Contains(body, wantExactSentence) {
 		t.Fatalf("expected the intro paragraph to end the range sentence with %q (single trailing period, no extra ticker), got: %s", wantExactSentence, body)
+	}
+}
+
+func postDispense(h *Handler, addr string) *httptest.ResponseRecorder {
+	form := url.Values{"address": {addr}}
+	req := httptest.NewRequest(http.MethodPost, "/request", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec := httptest.NewRecorder()
+	h.Request(rec, req)
+	return rec
+}
+
+func TestHandler_UnresolvedPaymentDoesNotInviteRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		wallet   *fakeWallet
+		auditErr error
+	}{
+		{"missing result", &fakeWallet{}, nil},
+		{"lost reply", &fakeWallet{sendErr: errors.New("private wallet message")}, nil},
+		{"failed audit", &fakeWallet{sendResp: successResponse(47)}, errors.New("private database message")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			addr := validTestnetAddress(t)
+			clock := &fakeClock{now: time.Now()}
+			repo := &fakeRepo{recordErr: tc.auditErr}
+			h := newTestHandler(repo, tc.wallet, clock)
+			for _, want := range []int{http.StatusAccepted, http.StatusTooManyRequests} {
+				rec := postDispense(h, addr)
+				body := rec.Body.String()
+				if rec.Code != want || !strings.Contains(body, "Do not resubmit.") ||
+					strings.Contains(body, "Success!") || strings.Contains(strings.ToLower(body), "try again") || strings.Contains(body, "private") {
+					t.Fatalf("unexpected guidance on pending request, status %d, want %d", rec.Code, want)
+				}
+				clock.now = clock.now.Add(24 * time.Hour)
+			}
+			if len(tc.wallet.sentRecipients) != 1 || len(repo.recorded) != 1 || !repo.pending[repo.recorded[0].ID] {
+				t.Fatal("expected one attempt and one pending reservation")
+			}
+		})
+	}
+}
+
+func TestHandler_WalletAcceptedBeforeBroadcast(t *testing.T) {
+	resp := successResponse(32)
+	resp.Results[0].FailureMessage = "internal details on pending broadcast"
+	repo := &fakeRepo{}
+	h := newTestHandler(repo, &fakeWallet{sendResp: resp}, &fakeClock{now: time.Now()})
+	rec := postDispense(h, validTestnetAddress(t))
+	body := rec.Body.String()
+	if rec.Code != http.StatusAccepted || !strings.Contains(body, "accepted 1 tXTM (tx id 32). Broadcast is pending.") ||
+		strings.Contains(body, "internal details") || strings.Contains(body, "Success!") || len(repo.recorded) != 1 || !repo.recorded[0].Success {
+		t.Fatalf("unexpected pending broadcast response, status %d, rows %+v", rec.Code, repo.recorded)
 	}
 }

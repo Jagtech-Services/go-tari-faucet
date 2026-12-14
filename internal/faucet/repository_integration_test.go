@@ -1,86 +1,91 @@
 package faucet
 
-// Integration tests against a real Postgres instance, proving
-// PGRepository.ReserveDispense's advisory-lock atomicity end-to-end --
-// this is the authoritative regression test for the live incident (5
-// concurrent requests for the same address all dispensing) that
-// TestService_Dispense_ConcurrentSameAddressAndIP in service_test.go can
-// only approximate with an in-memory fake.
-//
-// They are deliberately NOT run by default: `go test ./...` in a sandbox
-// with no Postgres available must not fail. Set FAUCET_TEST_DSN to a
-// Postgres connection string (pointing at a scratch/throwaway database --
-// this file DROPs and recreates the `dispenses` table) to run them, e.g.:
-//
-//	export FAUCET_TEST_DSN="postgres://postgres:postgres@127.0.0.1:5432/tari_faucet_test?sslmode=disable"
-//	go test ./internal/faucet/... -run Integration -race -v
-//
-// Verified manually in the implementing sandbox against a local
-// Postgres 17 instance (see the PR description for the actual command
-// transcript). CI/dev environments without Postgres will skip these
-// tests (not fail them) -- same convention go-crypto-pool's
-// internal/backend/db/integration_test.go uses for the same reason.
 import (
 	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"math"
 	"os"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/tari_generated"
 	"github.com/jackc/pgx/v4/pgxpool"
 )
 
-// testPGPool connects to FAUCET_TEST_DSN, skipping the test entirely if
-// it isn't set (rather than failing -- see package doc above).
+// Use a disposable database with CREATE permission. Every connection in
+// this pool sees only the schema created for this test and pg_catalog.
 func testPGPool(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	return testPGPoolWithIsolation(t, "")
+}
+
+func testPGPoolWithIsolation(t *testing.T, isolation string) *pgxpool.Pool {
 	t.Helper()
 	dsn := os.Getenv("FAUCET_TEST_DSN")
 	if dsn == "" {
-		t.Skip("FAUCET_TEST_DSN not set; skipping Postgres integration test (see package doc)")
+		if os.Getenv("GITHUB_ACTIONS") == "true" {
+			t.Fatal("CI requires FAUCET_TEST_DSN")
+		}
+		t.Skip("set FAUCET_TEST_DSN to run PostgreSQL integration tests")
 	}
-	ctx := context.Background()
-	pool, err := pgxpool.Connect(ctx, dsn)
+	config, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
-		t.Fatalf("pgxpool.Connect(%q): %v", dsn, err)
+		t.Fatal("invalid FAUCET_TEST_DSN")
+	}
+	var id [12]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		t.Fatal(err)
+	}
+	schema := fmt.Sprintf("faucet_test_%x", id)
+	config.ConnConfig.RuntimeParams["search_path"] = schema
+	if isolation != "" {
+		config.ConnConfig.RuntimeParams["default_transaction_isolation"] = isolation
+		config.MaxConns = max(3, config.MaxConns)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	pool, err := pgxpool.ConnectConfig(ctx, config)
+	if err != nil {
+		t.Fatalf("connect to test database: %v", err)
 	}
 	t.Cleanup(pool.Close)
+	if _, err := pool.Exec(ctx, "create schema "+schema); err != nil {
+		t.Fatalf("create test schema: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if _, err := pool.Exec(ctx, "drop schema "+schema+" cascade"); err != nil {
+			t.Errorf("remove test schema: %v", err)
+		}
+	})
+
+	ddl, err := os.ReadFile("../../migrations/tables.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, string(ddl)); err != nil {
+		t.Fatalf("apply migrations/tables.sql: %v", err)
+	}
 	return pool
 }
 
-// resetAndApplySchema drops the dispenses table if present, then
-// recreates it (and its indexes) by executing the real, unmodified
-// migrations/tables.sql this service ships with -- not a hand-rolled
-// approximation of the schema, so this test genuinely exercises the
-// same table/index shape production runs against.
-func resetAndApplySchema(t *testing.T, pool *pgxpool.Pool) {
-	t.Helper()
-	ctx := context.Background()
-	if _, err := pool.Exec(ctx, "drop table if exists dispenses cascade"); err != nil {
-		t.Fatalf("dropping dispenses table: %v", err)
-	}
-	schema, err := os.ReadFile("../../migrations/tables.sql")
-	if err != nil {
-		t.Fatalf("reading migrations/tables.sql: %v", err)
-	}
-	if _, err := pool.Exec(ctx, string(schema)); err != nil {
-		t.Fatalf("applying migrations/tables.sql: %v", err)
+// Exercise the production reservation race with the usual session isolation
+// and with a snapshot that would otherwise predate the advisory lock wait.
+func TestIntegrationReserveDispense_ConcurrentSameAddressAndIP(t *testing.T) {
+	for _, level := range []string{"read committed", "repeatable read"} {
+		t.Run(level, func(t *testing.T) {
+			checkConcurrentDispenses(t, testPGPoolWithIsolation(t, level))
+		})
 	}
 }
 
-// TestIntegrationReserveDispense_ConcurrentSameAddressAndIP is the
-// direct reproduction (and regression test) of the live incident this
-// branch fixes: N concurrent HTTP requests -- modeled here as N
-// concurrent Service.Dispense calls -- for the exact same address and
-// exact same ip, racing against a REAL Postgres connection running the
-// real migrations/tables.sql schema. Before this fix, PGRepository's
-// separate, unsynchronized LastSuccessfulDispense SELECT + RecordDispense
-// INSERT let all N pass the check before any audit row existed for the
-// others to see, so all N dispensed. With ReserveDispense's advisory
-// lock, exactly one must win.
-func TestIntegrationReserveDispense_ConcurrentSameAddressAndIP(t *testing.T) {
-	pool := testPGPool(t)
-	resetAndApplySchema(t, pool)
-
+func checkConcurrentDispenses(t *testing.T, pool *pgxpool.Pool) {
+	t.Helper()
 	validAddr := validTestnetAddress(t)
 	repo := NewPGRepository(pool)
 	wallet := &fakeWallet{sendResp: successResponse(99)}
@@ -91,6 +96,21 @@ func TestIntegrationReserveDispense_ConcurrentSameAddressAndIP(t *testing.T) {
 		Config: Config{DispenseAmount: 1000000, RateLimitWindow: time.Hour},
 	}
 
+	// Start with two or more transactions waiting for the same key.
+	// Otherwise a cold pool can serialize the test before the lock is hit.
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	gate, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer gate.Rollback(context.Background()) // also release on setup failure
+	const ip = "203.0.113.42"
+	if _, err := gate.Exec(ctx, "select pg_advisory_xact_lock(hashtext($1))", min(validAddr, ip)); err != nil {
+		t.Fatal(err)
+	}
+
 	const n = 20
 	results := make([]Result, n)
 	var wg sync.WaitGroup
@@ -98,8 +118,24 @@ func TestIntegrationReserveDispense_ConcurrentSameAddressAndIP(t *testing.T) {
 	for i := 0; i < n; i++ {
 		go func(i int) {
 			defer wg.Done()
-			results[i] = svc.Dispense(context.Background(), validAddr, "203.0.113.42")
+			results[i] = svc.Dispense(ctx, validAddr, ip)
 		}(i)
+	}
+	for {
+		var waiting bool
+		err = gate.QueryRow(ctx, `select count(*) >= 2 from pg_locks where locktype='advisory'
+            and not granted and pg_backend_pid() = any(pg_blocking_pids(pid))`).Scan(&waiting)
+		if err != nil || waiting {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if err != nil {
+		t.Errorf("waiting for concurrent sessions: %v", err)
+	}
+	released := time.Now().Truncate(time.Microsecond)
+	if err := gate.Rollback(context.Background()); err != nil {
+		t.Errorf("unlock: %v", err)
 	}
 	wg.Wait()
 
@@ -116,7 +152,7 @@ func TestIntegrationReserveDispense_ConcurrentSameAddressAndIP(t *testing.T) {
 		}
 	}
 	if successes != 1 {
-		t.Errorf("got %d OutcomeSuccess results across %d concurrent real-Postgres calls, want exactly 1 (this is the live incident's exact bug if it regresses: 500 XTM sent instead of 100)", successes, n)
+		t.Errorf("got %d OutcomeSuccess results across %d concurrent real-Postgres calls, want exactly 1", successes, n)
 	}
 	if rateLimited != n-1 {
 		t.Errorf("got %d OutcomeRateLimited results, want exactly %d", rateLimited, n-1)
@@ -128,109 +164,209 @@ func TestIntegrationReserveDispense_ConcurrentSameAddressAndIP(t *testing.T) {
 		t.Errorf("wallet.SendTransactions called %d times, want exactly 1 (only the winning reservation should ever reach the wallet)", len(wallet.sentRecipients))
 	}
 
-	// Cross-check directly against the table: only the one winning
-	// call ever inserts a placeholder row at all (every rate-limited
-	// call returns before ever touching the INSERT), so there must be
-	// exactly one row for this address total, and it must be the
-	// success=true one.
-	var totalRows, successRows int
-	if err := pool.QueryRow(context.Background(), "select count(*), count(*) filter (where success) from dispenses where address = $1", validAddr).Scan(&totalRows, &successRows); err != nil {
-		t.Fatalf("querying dispenses table directly: %v", err)
-	}
-	if totalRows != 1 {
-		t.Errorf("dispenses table has %d rows for this address, want exactly 1 (only the winning reservation should ever insert a row)", totalRows)
-	}
-	if successRows != 1 {
-		t.Errorf("dispenses table has %d success=true rows for this address, want exactly 1", successRows)
+	var createdAt time.Time
+	var success bool
+	var count int
+	err = pool.QueryRow(t.Context(), "select created_at, success, count(*) over () from dispenses where address = $1", validAddr).Scan(&createdAt, &success, &count)
+	if err != nil || count != 1 || !success || createdAt.Before(released) {
+		t.Fatalf("expected one success stamped after lock release %v, got count=%d success=%t created=%v err=%v", released, count, success, createdAt, err)
 	}
 }
 
-// TestIntegrationReserveDispense_FailedDispenseAllowsImmediateRetry
-// proves ReserveDispense's "or error is null" check correctly stops
-// blocking once a reservation is finalized as a FAILURE (as opposed to
-// a success, which should keep blocking for the full window): a wallet
-// error must not permanently -- or even temporarily -- lock a real user
-// out of retrying, only a genuine success should.
-func TestIntegrationReserveDispense_FailedDispenseAllowsImmediateRetry(t *testing.T) {
+func TestIntegrationReserveDispense_RejectionAllowsImmediateRetry(t *testing.T) {
 	pool := testPGPool(t)
-	resetAndApplySchema(t, pool)
-
-	validAddr := validTestnetAddress(t)
-	repo := NewPGRepository(pool)
-	failingWallet := &fakeWallet{sendErr: context.DeadlineExceeded}
+	addr := validTestnetAddress(t)
+	wallet := &fakeWallet{sendResp: &tari_generated.TransferResponse{Results: []*tari_generated.TransferResult{
+		{Address: addr, FailureMessage: "insufficient funds"},
+	}}}
 	svc := &Service{
-		Repo:   repo,
-		Wallet: failingWallet,
-		Clock:  RealClock{},
-		Config: Config{DispenseAmount: 1000000, RateLimitWindow: time.Hour},
+		Repo: NewPGRepository(pool), Wallet: wallet,
+		Config: Config{DispenseAmount: 1_000_000, RateLimitWindow: time.Hour},
 	}
-
-	first := svc.Dispense(context.Background(), validAddr, "203.0.113.99")
-	if first.Outcome != OutcomeError {
-		t.Fatalf("first Dispense (failing wallet) Outcome = %v, want OutcomeError", first.Outcome)
+	if first := svc.Dispense(t.Context(), addr, "203.0.113.99"); first.Outcome != OutcomeError {
+		t.Fatalf("expected definite rejection, got %+v", first)
 	}
-
-	succeedingWallet := &fakeWallet{sendResp: successResponse(1)}
-	svc.Wallet = succeedingWallet
-	second := svc.Dispense(context.Background(), validAddr, "203.0.113.99")
-	if second.Outcome != OutcomeSuccess {
-		t.Fatalf("second Dispense (same address/ip, after a FAILED first attempt) Outcome = %v, want OutcomeSuccess -- a failed dispense must not rate-limit the retry", second.Outcome)
+	wallet.sendResp = successResponse(1)
+	if next := svc.Dispense(t.Context(), addr, "203.0.113.99"); next.Outcome != OutcomeSuccess || len(wallet.sentRecipients) != 2 {
+		t.Fatalf("expected retry after rejection, got %+v", next)
 	}
 }
 
-// TestIntegrationReserveDispense_NoDeadlockWithSwappedAddressIPRoles is
-// the direct regression test for the deadlock-avoidance requirement in
-// ReserveDispense's lock-ordering doc comment: two distinct
-// address/ip pairs, concurrently hammered with their roles swapped
-// (goroutine group A: address=X ip=Y; group B: address=Y ip=X), must
-// never deadlock against each other's advisory locks. If the lock
-// order were naively "always address's lock first, then ip's", this
-// would deadlock. A bounded overall timeout turns a real deadlock into
-// a clear test failure instead of an indefinite hang.
+// A fast database error is a failure too, even if both callers return
+// before the deadline. Each pair must win at least one reservation.
 func TestIntegrationReserveDispense_NoDeadlockWithSwappedAddressIPRoles(t *testing.T) {
+	repo := NewPGRepository(testPGPool(t))
+	x, y := validTestnetAddress(t), validTestnetAddress(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	var wg sync.WaitGroup
+	for _, pair := range [][2]string{{x, y}, {y, x}} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			svc := Service{Repo: repo, Wallet: &fakeWallet{sendResp: successResponse(1)},
+				Config: Config{DispenseAmount: 1_000_000, RateLimitWindow: time.Millisecond}}
+			successes := 0
+			for i := 0; i < 100; i++ {
+				result := svc.Dispense(ctx, pair[0], pair[1])
+				switch result.Outcome {
+				case OutcomeSuccess:
+					successes++
+				case OutcomeRateLimited:
+				default:
+					t.Errorf("iteration %d failed: %+v", i, result)
+					return
+				}
+			}
+			if successes == 0 {
+				t.Error("no successful reservation for swapped pair")
+			}
+		}()
+	}
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type disconnectWallet struct {
+	*fakeWallet
+	cancel context.CancelFunc
+}
+
+func (w *disconnectWallet) SendTransactions(ctx context.Context, recipients []*tari_generated.PaymentRecipient, singleTx bool) (*tari_generated.TransferResponse, error) {
+	resp, err := w.fakeWallet.SendTransactions(ctx, recipients, singleTx)
+	w.cancel()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return resp, err
+}
+
+func TestIntegrationFinalizeAfterDisconnect(t *testing.T) {
 	pool := testPGPool(t)
-	resetAndApplySchema(t, pool)
-
-	addrX := validTestnetAddress(t)
-	addrY := validTestnetAddress(t)
 	repo := NewPGRepository(pool)
-
-	svcFor := func(w WalletClient) *Service {
-		return &Service{
-			Repo:   repo,
-			Wallet: w,
-			Clock:  RealClock{},
-			Config: Config{DispenseAmount: 1000000, RateLimitWindow: time.Millisecond}, // short window: lets repeated iterations re-dispense instead of just rate-limiting after the first
+	if err := repo.FinalizeDispense(t.Context(), -1, true, "", 1); err == nil {
+		t.Fatal("finalizing an absent row succeeded")
+	}
+	for i, txID := range []uint64{0, math.MaxUint64} {
+		req, cancel := context.WithCancel(t.Context())
+		wallet := &disconnectWallet{fakeWallet: &fakeWallet{sendResp: successResponse(txID)}, cancel: cancel}
+		svc := Service{Repo: repo, Wallet: wallet,
+			Config: Config{DispenseAmount: 1_500_001, RateLimitWindow: time.Hour}}
+		addr := validTestnetAddress(t)
+		got := svc.Dispense(req, addr, fmt.Sprintf("192.0.2.%d", i+1))
+		disconnected := req.Err() != nil
+		cancel()
+		if !disconnected || got.Outcome != OutcomeSuccess || got.TxID != txID {
+			t.Fatalf("expected wallet acceptance across disconnect, got %+v", got)
+		}
+		var id int64
+		var stored string
+		err := pool.QueryRow(t.Context(), "select id, tx_id::text from dispenses where address=$1 and success and amount=$2", addr, got.Amount).Scan(&id, &stored)
+		if err != nil || stored != strconv.FormatUint(txID, 10) {
+			t.Fatalf("stored transaction %q, want %d, err=%v", stored, txID, err)
+		}
+		if err := repo.FinalizeDispense(t.Context(), id, false, "late rejection", 0); err == nil {
+			t.Fatal("double finalization overwrote wallet acceptance")
 		}
 	}
+}
 
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		var wg sync.WaitGroup
-		const iterations = 100
-		wg.Add(2)
-		go func() {
-			defer wg.Done()
-			svc := svcFor(&fakeWallet{sendResp: successResponse(1)})
-			for i := 0; i < iterations; i++ {
-				svc.Dispense(context.Background(), addrX, addrY) // address=X, ip=Y
-			}
-		}()
-		go func() {
-			defer wg.Done()
-			svc := svcFor(&fakeWallet{sendResp: successResponse(1)})
-			for i := 0; i < iterations; i++ {
-				svc.Dispense(context.Background(), addrY, addrX) // address=Y, ip=X -- swapped roles
-			}
-		}()
-		wg.Wait()
-	}()
+type failAuditUpdate struct{ Repository }
 
-	select {
-	case <-done:
-		// no deadlock
-	case <-time.After(30 * time.Second):
-		t.Fatal("timed out waiting for swapped-role concurrent Dispense calls to finish -- likely a deadlock in ReserveDispense's advisory-lock ordering")
+func (r failAuditUpdate) FinalizeDispense(context.Context, int64, bool, string, uint64) error {
+	return errors.New("audit write failed")
+}
+
+// Rebuild the service from the database after a lost reply or failed
+// audit update. No in-memory state is available to prevent a second send.
+func TestIntegrationUnresolvedTransferSurvivesRestart(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		wallet     *fakeWallet
+		writeFails bool
+	}{
+		{"deadline", &fakeWallet{sendErr: context.DeadlineExceeded}, false},
+		{"missing reply", &fakeWallet{}, false},
+		{"accepted but update failed", &fakeWallet{sendResp: successResponse(math.MaxUint64)}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			pool := testPGPool(t)
+			addr, other := validTestnetAddress(t), validTestnetAddress(t)
+			const ip, otherIP = "192.0.2.30", "192.0.2.31"
+			clock := &fakeClock{now: time.Now().UTC().Truncate(time.Microsecond)}
+			cfg := Config{DispenseAmount: 1_000_000, RateLimitWindow: time.Hour}
+			svc := Service{Repo: NewPGRepository(pool), Wallet: tc.wallet, Clock: clock, Config: cfg}
+			if tc.writeFails {
+				svc.Repo = failAuditUpdate{svc.Repo}
+			}
+			first := svc.Dispense(ctx, addr, ip)
+			if first.Outcome != OutcomePending || first.Err == nil || len(tc.wallet.sentRecipients) != 1 {
+				t.Fatalf("expected one unresolved request, got %+v", first)
+			}
+			if tc.writeFails && first.TxID != math.MaxUint64 {
+				t.Fatal("lost wallet transaction ID after failed audit write")
+			}
+			var id int64
+			err := pool.QueryRow(ctx, "select id from dispenses where address=$1 and ip=$2 and not success and error is null and tx_id is null", addr, ip).Scan(&id)
+			if err != nil {
+				t.Fatalf("pending reservation missing: %v", err)
+			}
+			clock.now = clock.now.Add(24 * time.Hour)
+			repo := NewPGRepository(pool)
+			nextWallet := &fakeWallet{sendResp: successResponse(42)}
+			restarted := Service{Repo: repo, Wallet: nextWallet, Clock: clock, Config: cfg}
+			for _, pair := range [][2]string{{addr, ip}, {addr, otherIP}, {other, ip}} {
+				got := restarted.Dispense(ctx, pair[0], pair[1])
+				if got.Outcome != OutcomeRateLimited || !got.RetryAfter.IsZero() || len(nextWallet.sentRecipients) != 0 {
+					t.Fatalf("retry should be held for reconciliation: %+v", got)
+				}
+			}
+			if got := restarted.Dispense(ctx, other, otherIP); got.Outcome != OutcomeSuccess {
+				t.Fatalf("unrelated request blocked: %+v", got)
+			}
+			// Manual resolution requires external wallet evidence. Simulate
+			// each decision here and never resend during reconciliation.
+			reason := "verified no transfer"
+			if tc.writeFails {
+				reason = ""
+			}
+			if err := repo.FinalizeDispense(ctx, id, false, "", 0); err == nil {
+				t.Fatal("an empty rejection reason released the hold")
+			}
+			if err := repo.FinalizeDispense(ctx, id, tc.writeFails, reason, first.TxID); err != nil {
+				t.Fatal(err)
+			}
+			if len(nextWallet.sentRecipients) != 1 {
+				t.Fatal("reconciliation unexpectedly sent a payment")
+			}
+			if got := restarted.Dispense(ctx, addr, ip); got.Outcome != OutcomeSuccess {
+				t.Fatalf("resolved old reservation still blocked: %+v", got)
+			}
+		})
+	}
+}
+
+func TestIntegrationRateLimitExpiry(t *testing.T) {
+	repo := NewPGRepository(testPGPool(t))
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	clock := &fakeClock{now: base}
+	wallet := &fakeWallet{sendResp: successResponse(1)}
+	svc := Service{Repo: repo, Wallet: wallet, Clock: clock, Config: Config{DispenseAmount: 1_000_000, RateLimitWindow: time.Hour}}
+	addr := validTestnetAddress(t)
+	const ip = "192.0.2.90"
+	if first := svc.Dispense(t.Context(), addr, ip); first.Outcome != OutcomeSuccess {
+		t.Fatalf("first payment: %+v", first)
+	}
+	clock.now = base.Add(time.Hour - time.Microsecond)
+	blocked := svc.Dispense(t.Context(), addr, ip)
+	if blocked.Outcome != OutcomeRateLimited || !blocked.RetryAfter.Equal(base.Add(time.Hour)) || len(wallet.sentRecipients) != 1 {
+		t.Fatalf("missing or incorrect retry time: %+v", blocked)
+	}
+	clock.now = blocked.RetryAfter
+	if got := svc.Dispense(t.Context(), addr, ip); got.Outcome != OutcomeSuccess || len(wallet.sentRecipients) != 2 {
+		t.Fatalf("expected a new payment at the stated retry time: %+v", got)
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/Jagtech-Services/go-tari-lib/v3/address"
 	"github.com/sirupsen/logrus"
@@ -167,8 +168,22 @@ func (h *Handler) Request(w http.ResponseWriter, r *http.Request) {
 	result := h.Service.Dispense(r.Context(), rawAddress, ip)
 	switch result.Outcome {
 	case OutcomeSuccess:
+		amount := formatAmount(result.Amount, h.Service.Config.Ticker)
+		if result.BroadcastPending {
+			h.renderIndex(w, indexData{
+				Message:    fmt.Sprintf("The wallet accepted %s (tx id %d). Broadcast is pending. Do not resubmit.", amount, result.TxID),
+				StatusCode: http.StatusAccepted,
+			})
+			return
+		}
 		h.renderIndex(w, indexData{
-			Message: fmt.Sprintf("Success! Sent %s (tx id %d).", formatXTM(result.Amount), result.TxID),
+			Message: fmt.Sprintf("Success! Sent %s (tx id %d).", amount, result.TxID),
+		})
+	case OutcomePending:
+		h.renderIndex(w, indexData{
+			Message:    "We could not confirm this transfer. Do not resubmit. Check your wallet and contact the faucet operator.",
+			IsError:    true,
+			StatusCode: http.StatusAccepted,
 		})
 	case OutcomeInvalidAddress:
 		h.renderIndex(w, indexData{
@@ -177,6 +192,14 @@ func (h *Handler) Request(w http.ResponseWriter, r *http.Request) {
 			IsError: true,
 		})
 	case OutcomeRateLimited:
+		if result.RetryAfter.IsZero() {
+			h.renderIndex(w, indexData{
+				Message:    "A request for this address or IP is still pending. Do not resubmit. Contact the faucet operator if it remains unresolved.",
+				IsError:    true,
+				StatusCode: http.StatusTooManyRequests,
+			})
+			return
+		}
 		h.renderIndex(w, indexData{
 			Address:    rawAddress,
 			Message:    fmt.Sprintf("This address or IP has already received %s recently. Try again after %s.", h.Service.Config.Ticker, result.RetryAfter.Format("2006-01-02 15:04:05 MST")),
@@ -199,9 +222,11 @@ func (h *Handler) Request(w http.ResponseWriter, r *http.Request) {
 // instead of dialing the wallet per request, so a slow/hung wallet GRPC
 // call can never delay this response.
 func (h *Handler) Healthz(w http.ResponseWriter, r *http.Request) {
-	if err := h.Service.Repo.Ping(r.Context()); err != nil {
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+	if err := h.Service.Repo.Ping(ctx); err != nil {
 		w.WriteHeader(http.StatusServiceUnavailable)
-		_, _ = fmt.Fprintf(w, "unhealthy: %v\n", err)
+		_, _ = fmt.Fprintln(w, "unhealthy: database unavailable")
 		return
 	}
 	if _, _, walletUp, walletUpOK := h.StatusCache.Get(); !walletUpOK || !walletUp {
@@ -244,8 +269,14 @@ func (h *Handler) renderIndex(w http.ResponseWriter, data indexData) {
 	data.NetworkNickname = h.Service.Config.NetworkNickname
 	data.TurnstileEnabled = h.Service.Config.TurnstileEnabled
 	data.TurnstileSiteKey = h.Service.Config.TurnstileSiteKey
-	data.DispenseAmount = h.Service.Config.DispenseAmount
-	data.MaxDispenseAmount = h.Service.Config.MaxDispenseAmount
+	if h.Service.Config.MaxDispenseAmount > h.Service.Config.DispenseAmount {
+		lo, hi, err := h.Service.Config.amountBounds()
+		if err != nil {
+			http.Error(w, "invalid faucet amount configuration", http.StatusServiceUnavailable)
+			return
+		}
+		data.DispenseAmount, data.MaxDispenseAmount = lo, hi
+	}
 	balance, balanceOK, _, _ := h.StatusCache.Get()
 	if !balanceOK {
 		data.FaucetBalanceErr = true

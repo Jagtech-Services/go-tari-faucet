@@ -4,10 +4,12 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"math/big"
 	"time"
 
 	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/tari_generated"
+	"github.com/Jagtech-Services/go-tari-lib/v3/address"
 	"github.com/sirupsen/logrus"
 )
 
@@ -21,27 +23,23 @@ const (
 	// OutcomeInvalidAddress means the submitted address failed
 	// address.Parse validation.
 	OutcomeInvalidAddress
-	// OutcomeRateLimited means the address or IP has dispensed
-	// successfully within the configured rate-limit window.
+	// OutcomeRateLimited covers both a recent success and an unresolved request.
 	OutcomeRateLimited
 	// OutcomeError means something else went wrong (DB or wallet GRPC
 	// failure) -- the request should still get a clean error, not a 500.
 	OutcomeError
+	// OutcomePending means that retrying could send a second payment.
+	OutcomePending
 )
 
 // Result is the outcome of a single Dispense call.
 type Result struct {
-	Outcome    Outcome
-	RetryAfter time.Time // valid only when Outcome == OutcomeRateLimited
-	Err        error     // non-nil for OutcomeInvalidAddress/OutcomeError
-	TxID       uint64    // valid only when Outcome == OutcomeSuccess
-	// Amount is the actual chosen dispense amount (in microMinotari) for
-	// this call, from Service.chooseDispenseAmount -- always the fixed
-	// Config.DispenseAmount when the random range is off, otherwise the
-	// per-call random amount that was actually sent to the wallet. Set
-	// on OutcomeSuccess; also set on OutcomeError to reflect the amount
-	// that was attempted, for logging/debugging purposes.
-	Amount uint64
+	Outcome          Outcome
+	RetryAfter       time.Time // zero while a matching reservation is unresolved
+	Err              error
+	TxID             uint64
+	Amount           uint64 // microMinotari chosen once for this request
+	BroadcastPending bool   // wallet accepted the transfer but has not confirmed broadcast
 }
 
 // Config holds Service's tunables, all of which are wired from main.go's
@@ -156,17 +154,18 @@ type Service struct {
 	Logger *logrus.Logger
 }
 
-// Dispense validates rawAddress, checks the rate limit for both the address
-// and ip, and -- if allowed -- sends Config.DispenseAmount to the address
-// via the wallet, recording the attempt in Repository regardless of
-// outcome.
+// Dispense reserves both rate-limit keys before dispatching a single
+// transfer. An inconclusive result leaves the reservation in place.
 func (s *Service) Dispense(ctx context.Context, rawAddress, ip string) Result {
 	logger := s.Logger
 	if logger == nil {
 		logger = logrus.StandardLogger()
 	}
 
-	_, base58Addr, err := ValidateAddress(rawAddress)
+	addr, base58Addr, err := ValidateAddress(rawAddress)
+	if err == nil && !addr.Features().Contains(address.FeatureOneSided) {
+		err = errors.New("this faucet requires a one-sided payment address")
+	}
 	if err != nil {
 		logger.WithFields(logrus.Fields{
 			"address": rawAddress,
@@ -175,20 +174,18 @@ func (s *Service) Dispense(ctx context.Context, rawAddress, ip string) Result {
 		return Result{Outcome: OutcomeInvalidAddress, Err: err}
 	}
 
-	now := s.now()
-	since := now.Add(-s.Config.RateLimitWindow)
-	// chooseDispenseAmount is called exactly once per Dispense call, up
-	// front, so every downstream use -- the rate-limit reservation, the
-	// wallet send, the audit finalize, and the returned Result -- all
-	// agree on the exact same amount for this request.
-	amount := s.chooseDispenseAmount()
-	// ReserveDispense does the rate-limit check AND reserves a
-	// placeholder audit row atomically (see its doc comment) -- this is
-	// the fix for the race that let concurrent requests for the same
-	// address/ip all pass a plain "check" SELECT before any of their
-	// "record" INSERTs landed. Nothing below this point may re-derive
-	// the rate-limit decision from a separate, unsynchronized read.
-	reservation, err := s.Repo.ReserveDispense(ctx, base58Addr, ip, amount, since, now)
+	// Choose once so the reserved, sent and displayed amounts agree.
+	amount, err := s.chooseDispenseAmount()
+	if err != nil {
+		return Result{Outcome: OutcomeError, Err: err}
+	}
+	if err := ctx.Err(); err != nil {
+		return Result{Outcome: OutcomeError, Err: err}
+	}
+	// Keep the request cancelable until it has a committed reservation.
+	reserveCtx, cancelReserve := context.WithTimeout(ctx, 5*time.Second)
+	reservation, err := s.Repo.ReserveDispense(reserveCtx, base58Addr, ip, amount, s.Config.RateLimitWindow, s.now)
+	cancelReserve()
 	if err != nil {
 		logger.WithFields(logrus.Fields{
 			"address": base58Addr,
@@ -198,6 +195,9 @@ func (s *Service) Dispense(ctx context.Context, rawAddress, ip string) Result {
 		return Result{Outcome: OutcomeError, Err: err, Amount: amount}
 	}
 	if reservation.RateLimited {
+		if reservation.Pending {
+			return Result{Outcome: OutcomeRateLimited}
+		}
 		retryAfter := reservation.LastSuccessAt.Add(s.Config.RateLimitWindow)
 		logger.WithFields(logrus.Fields{
 			"address":     base58Addr,
@@ -207,68 +207,40 @@ func (s *Service) Dispense(ctx context.Context, rawAddress, ip string) Result {
 		return Result{Outcome: OutcomeRateLimited, RetryAfter: retryAfter}
 	}
 
-	// the faucet only ever sends a single recipient per dispense call, so
-	// single_tx is semantically a no-op here — pass false deliberately
-	// rather than leaving it implicit.
-	resp, sendErr := s.Wallet.SendTransactions([]*tari_generated.PaymentRecipient{
-		{
-			Address:     base58Addr,
-			Amount:      amount,
-			FeePerGram:  5,
-			PaymentType: tari_generated.PaymentRecipient_ONE_SIDED,
-		},
-	}, false)
-
-	success, errMsg, txID, result := s.buildResult(resp, sendErr)
+	// The committed reservation is the durable hold. Only a definitive
+	// wallet result can clear it, even after the normal limit expires.
+	log := logger.WithFields(logrus.Fields{"reservation_id": reservation.ID, "amount": amount})
+	result := s.transfer(ctx, base58Addr, amount)
 	result.Amount = amount
-
-	// Deliberately outside of ReserveDispense's advisory-lock
-	// transaction -- see FinalizeDispense's doc comment for why this
-	// (potentially slow, wallet-RPC-dependent) write must never hold
-	// that lock.
-	if finalizeErr := s.Repo.FinalizeDispense(ctx, reservation.ID, success, errMsg, txID); finalizeErr != nil {
-		logger.WithFields(logrus.Fields{
-			"address": base58Addr,
-			"ip":      ip,
-			"error":   finalizeErr,
-		}).Error("faucet: failed to finalize dispense audit row")
+	if result.Outcome == OutcomePending {
+		log.WithError(result.Err).Error("faucet: reconcile uncertain transfer before retry")
+		return result
 	}
 
-	logFields := logrus.Fields{
-		"address": base58Addr,
-		"ip":      ip,
-		"amount":  amount,
-		"success": success,
+	success := result.Outcome == OutcomeSuccess
+	var reason string
+	if result.Err != nil {
+		reason = result.Err.Error()
 	}
-	if errMsg != "" {
-		logFields["error"] = errMsg
+
+	// A disconnect after submission must not cancel the audit update.
+	// Give this write its own budget even if the wallet used its full one.
+	finalCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := s.Repo.FinalizeDispense(finalCtx, reservation.ID, success, reason, result.TxID); err != nil {
+		log.WithFields(logrus.Fields{"wallet_accepted": success, "tx_id": result.TxID}).
+			WithError(err).Error("faucet: failed to finalize reservation, reconcile before retry")
+		result.Outcome = OutcomePending
+		result.Err = fmt.Errorf("finalize dispense %d: %w", reservation.ID, err)
+		return result
 	}
 	if success {
-		logger.WithFields(logFields).Info("faucet: dispense attempt")
+		log.WithFields(logrus.Fields{"tx_id": result.TxID, "broadcast_pending": result.BroadcastPending}).
+			Info("faucet: wallet accepted dispense")
 	} else {
-		logger.WithFields(logFields).Warn("faucet: dispense attempt")
+		log.WithError(result.Err).Warn("faucet: dispense rejected")
 	}
-
 	return result
-}
-
-// buildResult interprets the wallet's SendTransactions response, returning
-// the success/error/txID values the caller records via FinalizeDispense
-// alongside the Result to send back to the handler.
-func (s *Service) buildResult(resp *tari_generated.TransferResponse, sendErr error) (success bool, errMsg string, txID uint64, result Result) {
-	if sendErr != nil {
-		return false, sendErr.Error(), 0, Result{Outcome: OutcomeError, Err: sendErr}
-	}
-	if resp == nil || len(resp.GetResults()) == 0 {
-		err := errors.New("wallet returned no transfer result")
-		return false, err.Error(), 0, Result{Outcome: OutcomeError, Err: err}
-	}
-	txResult := resp.GetResults()[0]
-	if !txResult.GetIsSuccess() {
-		err := errors.New(txResult.GetFailureMessage())
-		return false, txResult.GetFailureMessage(), 0, Result{Outcome: OutcomeError, Err: err}
-	}
-	return true, "", txResult.GetTransactionId(), Result{Outcome: OutcomeSuccess, TxID: txResult.GetTransactionId()}
 }
 
 func (s *Service) now() time.Time {
@@ -278,57 +250,9 @@ func (s *Service) now() time.Time {
 	return s.Clock.Now()
 }
 
-// chooseDispenseAmount decides the amount (in microMinotari) to dispense
-// for a single Dispense call.
-//
-// When Config.MaxDispenseAmount is 0 or <= Config.DispenseAmount, the
-// random-range feature is off: this returns Config.DispenseAmount
-// directly, an early return that never touches s.Rand at all -- not
-// even a zero-width-range call -- so this path (the only one today's
-// testnet deployment exercises, since it only ever sets
-// -dispense-amount) is provably untouched by any randomness.
-//
-// Otherwise, it picks a new random amount, independently per call,
-// uniformly distributed over the inclusive range [DispenseAmount,
-// MaxDispenseAmount], quantized to whole-token steps: we intentionally
-// never dispense a fractional token amount -- it would look like a bug,
-// not a feature. This is done by picking a random integer count of
-// whole tokens in [DispenseAmount/1_000_000, MaxDispenseAmount/1_000_000]
-// (inclusive) via s.Rand, then multiplying that count back up by
-// 1_000_000.
-func (s *Service) chooseDispenseAmount() uint64 {
-	if s.Config.MaxDispenseAmount == 0 || s.Config.MaxDispenseAmount <= s.Config.DispenseAmount {
-		return s.Config.DispenseAmount
-	}
-	minTokens := int64(s.Config.DispenseAmount / microMinotariPerXTM)
-	maxTokens := int64(s.Config.MaxDispenseAmount / microMinotariPerXTM)
-	var tokens int64
-	if s.Rand == nil {
-		tokens = cryptoRandAmountRandomizer{}.IntRange(minTokens, maxTokens)
-	} else {
-		tokens = s.Rand.IntRange(minTokens, maxTokens)
-	}
-	return uint64(tokens) * microMinotariPerXTM
-}
-
-// CurrentBalance returns the wallet's currently spendable (available)
-// balance, in microMinotari, via a live WalletClient.GetBalance call.
-// ctx is accepted for symmetry with HealthCheck/Dispense's context-
-// shaped signatures, even though the underlying WalletClient.GetBalance
-// call (like SendTransactions/GetWalletConnectivity) doesn't take one
-// yet.
-//
-// Handler.Index does NOT call this directly -- it reads StatusCache
-// instead, so the balance display never blocks a request on a live
-// wallet GRPC call (WalletClient.GetBalance has no timeout and has been
-// observed to occasionally hang for 10+ seconds). StatusCache's
-// background poll loop calls the wallet directly rather than through
-// this method (Repo isn't involved in the balance/connectivity poll at
-// all), so this method today exists as the live/synchronous primitive
-// this package's tests exercise directly; it remains available for any
-// caller that genuinely needs a fresh, uncached read.
-func (s *Service) CurrentBalance(_ context.Context) (uint64, error) {
-	resp, err := s.Wallet.GetBalance()
+// CurrentBalance returns a live wallet reading. HTTP handlers use StatusCache.
+func (s *Service) CurrentBalance(ctx context.Context) (uint64, error) {
+	resp, err := s.Wallet.GetBalances(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -338,22 +262,13 @@ func (s *Service) CurrentBalance(_ context.Context) (uint64, error) {
 	return resp.GetAvailableBalance(), nil
 }
 
-// HealthCheck reports whether both Postgres (via Repository.Ping) and the
-// wallet GRPC connection (via WalletClient.GetWalletConnectivity) are
-// reachable. A non-nil error means /healthz should return 503.
-//
-// Handler.Healthz does NOT call this directly -- it pings Postgres live
-// (via Service.Repo.Ping, same as here) but reads the wallet's
-// connectivity from StatusCache instead of calling
-// WalletClient.GetWalletConnectivity synchronously per request, for the
-// same no-request-should-block-on-a-live-wallet-call reason
-// CurrentBalance's doc comment describes. This method remains available
-// as the live/synchronous primitive.
+// HealthCheck probes both dependencies directly. The HTTP health handler
+// instead reads the last fresh wallet connectivity observation.
 func (s *Service) HealthCheck(ctx context.Context) error {
 	if err := s.Repo.Ping(ctx); err != nil {
 		return err
 	}
-	resp, err := s.Wallet.GetWalletConnectivity()
+	resp, err := s.Wallet.GetWalletConnectivity(ctx)
 	if err != nil {
 		return err
 	}
