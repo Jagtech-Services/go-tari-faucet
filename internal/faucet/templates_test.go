@@ -2,12 +2,12 @@ package faucet
 
 import "testing"
 
-// TestFormatXTM covers the shared microMinotari -> XTM display
+// TestFormatAmount covers the shared microMinotari -> XTM display
 // conversion used by both indexTemplate's balance display and the
 // Request handler's success message. All internal representations stay
 // raw microMinotari uint64 -- this only exercises the display-layer
 // formatting.
-func TestFormatXTM(t *testing.T) {
+func TestFormatAmount(t *testing.T) {
 	tests := []struct {
 		name string
 		n    uint64
@@ -31,8 +31,8 @@ func TestFormatXTM(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := formatXTM(tt.n); got != tt.want {
-				t.Fatalf("formatXTM(%d) = %q, want %q", tt.n, got, tt.want)
+			if got := formatAmount(tt.n, "XTM"); got != tt.want {
+				t.Fatalf("formatAmount(%d) = %q, want %q", tt.n, got, tt.want)
 			}
 		})
 	}

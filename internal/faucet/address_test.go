@@ -8,7 +8,7 @@ import (
 )
 
 func TestValidateAddress_AcceptsWellFormedAddress(t *testing.T) {
-	valid := validTestnetAddress(t)
+	valid := interactiveTestnetAddress(t)
 	addr, base58, err := ValidateAddress(valid)
 	if err != nil {
 		t.Fatalf("ValidateAddress(%q) returned unexpected error: %v", valid, err)

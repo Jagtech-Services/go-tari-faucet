@@ -3,6 +3,8 @@ package faucet
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v4"
@@ -22,57 +24,20 @@ type DispenseRecord struct {
 	CreatedAt time.Time
 }
 
-// Reservation is the result of ReserveDispense.
-//
-// If RateLimited is false, ID identifies the placeholder audit row
-// ReserveDispense already inserted (success=false) -- the caller must
-// follow up with exactly one FinalizeDispense(ctx, ID, ...) once the
-// wallet call completes, to fill in the row's real outcome.
-//
-// If RateLimited is true, no row was inserted; LastSuccessAt is the
-// timestamp ReserveDispense's rolling-window check found (mirroring the
-// old LastSuccessfulDispense's return value), so callers can compute a
-// retry-after time the same way they did before. Note this timestamp can
-// come from either a confirmed successful dispense OR another request's
-// still-in-flight reservation (see ReserveDispense's doc comment on why
-// pending reservations must block too) -- in the latter case it's the
-// reservation time, a close-enough approximation for a user-facing
-// "try again after" message.
+// Reservation identifies a new durable hold or a reason to refuse a send.
+// A pending transfer has no safe retry time until it is reconciled.
 type Reservation struct {
 	ID            int64
 	RateLimited   bool
+	Pending       bool
 	LastSuccessAt time.Time
 }
 
-// Repository is the narrow persistence surface Service depends on, so tests
-// can supply an in-memory fake instead of a live Postgres connection (same
-// convention as go-crypto-pool/internal/backend/unlocker's Repository
-// interface).
 type Repository interface {
-	// ReserveDispense atomically checks the rolling-window rate limit for
-	// address and ip (whichever last dispensed successfully more
-	// recently, at or after since) and, if neither is currently rate
-	// limited, inserts a placeholder (success=false) audit row and
-	// returns its ID -- all within a single transaction serialized by a
-	// Postgres advisory lock, so two concurrent calls for the same
-	// address or ip can never both pass the check before either's
-	// reservation row is visible to the other (the TOCTOU race the
-	// advisory lock exists to close). See PGRepository.ReserveDispense
-	// for the exact locking mechanism.
-	//
-	// The returned Reservation's ID is only valid (non-zero) when
-	// RateLimited is false; callers must not call FinalizeDispense at
-	// all when RateLimited is true (no row was inserted for it to
-	// finalize).
-	ReserveDispense(ctx context.Context, address, ip string, amount uint64, since, now time.Time) (Reservation, error)
-	// FinalizeDispense updates the placeholder row ReserveDispense
-	// inserted (identified by id) with the wallet call's real outcome.
-	// It must be called at most once per successful ReserveDispense
-	// call, after the wallet RPC completes -- deliberately outside the
-	// advisory-lock transaction, so a slow wallet call never holds the
-	// lock and serializes unrelated requests behind it.
+	// ReserveDispense checks both keys and commits the hold before any wallet call.
+	ReserveDispense(ctx context.Context, address, ip string, amount uint64, window time.Duration, currentTime func() time.Time) (Reservation, error)
+	// FinalizeDispense records a definite acceptance or rejection only.
 	FinalizeDispense(ctx context.Context, id int64, success bool, errMsg string, txID uint64) error
-	// Ping verifies the underlying database connection is reachable.
 	Ping(ctx context.Context) error
 }
 
@@ -88,43 +53,13 @@ func NewPGRepository(pool *pgxpool.Pool) *PGRepository {
 	return &PGRepository{pool: pool}
 }
 
-// ReserveDispense is the atomic check-and-reserve step that closes the
-// TOCTOU race between the old LastSuccessfulDispense (a plain SELECT) and
-// RecordDispense (a plain INSERT after the wallet call): with those as two
-// separate, unsynchronized round-trips, N concurrent requests for the same
-// address/ip could all observe "not rate limited" before any of their
-// audit rows existed for the others to see, and all N would dispense.
-//
-// This method instead does the whole check-then-reserve inside one
-// transaction, serialized by a Postgres session-level advisory lock keyed
-// on address and on ip (pg_advisory_xact_lock(hashtext(...))), so a second
-// concurrent call for the same address or ip blocks until the first
-// call's transaction (and thus its lock) is released -- and by then the
-// first call's placeholder row is already committed and visible, so the
-// second call's rate-limit re-check inside its own lock sees it and
-// correctly reports RateLimited.
-//
-// The two advisory locks (address, ip) are always acquired in an order
-// derived purely from the pair of raw strings involved -- the smaller of
-// the two (by Go string comparison) first -- never in "address always
-// before ip" order. That matters because two concurrent requests can have
-// their address/ip roles swapped (request A: address=X ip=Y; request B:
-// address=Y ip=X); locking in "address first" order would then have A
-// waiting on ip=Y's lock while holding address=X's, and B waiting on
-// address=Y's lock while holding ip=X's -- a classic deadlock. Sorting by
-// the string pair itself instead of by field role means both requests
-// agree on which of {X, Y} gets locked first regardless of which one each
-// happens to call "address", so there is no circular wait.
-//
-// The transaction commits (releasing the advisory lock) immediately after
-// the placeholder row is inserted -- it does NOT stay open for the wallet
-// RPC. Holding the lock across a slow wallet call would serialize every
-// unrelated request behind whichever one is currently mid-wallet-call,
-// which is an unacceptable latency regression; only the check+reserve
-// step itself needs to be atomic. See FinalizeDispense for the follow-up
-// update, made after the wallet call, with no lock held.
-func (r *PGRepository) ReserveDispense(ctx context.Context, address, ip string, amount uint64, since, now time.Time) (Reservation, error) {
-	tx, err := r.pool.Begin(ctx)
+// ReserveDispense holds both transaction-scoped advisory locks until the
+// reservation is committed. Lock the keys in the same order even if two
+// callers swap address and IP. Never retain a lock across a wallet RPC.
+func (r *PGRepository) ReserveDispense(ctx context.Context, address, ip string, amount uint64, window time.Duration, currentTime func() time.Time) (Reservation, error) {
+	// The lookup must see the previous lock holder's commit. A session
+	// default of REPEATABLE READ would freeze the snapshot before the wait.
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return Reservation{}, err
 	}
@@ -148,30 +83,22 @@ func (r *PGRepository) ReserveDispense(ctx context.Context, address, ip string, 
 		}
 	}
 
-	// Almost the same rolling-window rate-limit query
-	// LastSuccessfulDispense used, with one deliberate addition:
-	// `or error is null`. `error` is only ever NULL for a row that
-	// hasn't been finalized yet (FinalizeDispense always writes a
-	// literal string -- possibly "" for success, never NULL -- see its
-	// doc comment); a finalized failure has a non-null error and
-	// (correctly) stops blocking future requests, same as before, but
-	// a still-*pending* reservation (another Dispense call's wallet
-	// RPC is in flight right now) must ALSO block concurrent callers,
-	// even though its success column is still false. Without this,
-	// this whole method degenerates back into the original bug: two
-	// concurrent callers would each insert their own placeholder and
-	// neither would ever see the other's, because neither's `success`
-	// is true yet. Each half stays unioned separately so each still
-	// hits its own trailing-created_at index (see migrations/
-	// tables.sql) instead of table-scanning.
+	// Start the window after the pool and lock waits.
+	now := currentTime()
+	since := now.Add(-window)
+
+	// A success blocks for the configured window. An in-flight or unknown
+	// transfer blocks until a definitive result is recorded, across restarts
+	// and regardless of age. Prefer that hold to any timed limit.
 	const lookupQuery = `
-(select created_at from dispenses where (success or error is null) and address = $1 and created_at >= $3 order by created_at desc limit 1)
-union all
-(select created_at from dispenses where (success or error is null) and ip = $2 and created_at >= $3 order by created_at desc limit 1)
-order by created_at desc
+select created_at, not success as pending from dispenses
+where (address = $1 or ip = $2)
+  and ((success and created_at > $3) or (not success and error is null))
+order by pending desc, created_at desc
 limit 1`
 	var last time.Time
-	scanErr := tx.QueryRow(ctx, lookupQuery, address, ip, since).Scan(&last)
+	var pending bool
+	scanErr := tx.QueryRow(ctx, lookupQuery, address, ip, since).Scan(&last, &pending)
 	if scanErr != nil && !errors.Is(scanErr, pgx.ErrNoRows) {
 		return Reservation{}, scanErr
 	}
@@ -183,7 +110,7 @@ limit 1`
 			return Reservation{}, err
 		}
 		committed = true
-		return Reservation{RateLimited: true, LastSuccessAt: last}, nil
+		return Reservation{RateLimited: true, Pending: pending, LastSuccessAt: last}, nil
 	}
 
 	const insertQuery = `
@@ -201,22 +128,24 @@ returning id`
 	return Reservation{ID: id}, nil
 }
 
-// FinalizeDispense updates the placeholder row ReserveDispense inserted
-// (by id) with the wallet call's real outcome. Deliberately a plain,
-// lock-free UPDATE -- by this point the row already exists and is only
-// ever touched by the one Dispense call that reserved it, so there is no
-// concurrent-access hazard here to guard against.
-//
-// error is always written as a literal string -- "" for a successful
-// dispense, never NULL -- specifically so ReserveDispense's "or error is
-// null" clause can treat "error IS NULL" as an unambiguous "still
-// pending, not yet finalized" signal (see its doc comment). Writing NULL
-// here for the success case would make a finalized success
-// indistinguishable from a still-in-flight reservation.
+// FinalizeDispense is a single transition out of the pending state.
+// A concurrent reconciliation must never be silently overwritten.
 func (r *PGRepository) FinalizeDispense(ctx context.Context, id int64, success bool, errMsg string, txID uint64) error {
-	const query = `update dispenses set success = $2, error = $3, tx_id = $4 where id = $1`
-	_, err := r.pool.Exec(ctx, query, id, success, errMsg, txID)
-	return err
+	if !success && errMsg == "" {
+		return errors.New("a rejected dispense requires a reason")
+	}
+	const query = `update dispenses set success = $2, error = $3, tx_id = $4::text::numeric
+where id = $1 and not success and error is null`
+	// Tari uses the entire unsigned 64-bit range. Never pass IDs through
+	// a signed bigint or floating point conversion.
+	tag, err := r.pool.Exec(ctx, query, id, success, errMsg, strconv.FormatUint(txID, 10))
+	if err != nil {
+		return fmt.Errorf("update dispense: %w", err)
+	}
+	if tag.RowsAffected() != 1 {
+		return fmt.Errorf("dispense %d is missing or already resolved", id)
+	}
+	return nil
 }
 
 // Ping runs a trivial round-trip query against Postgres for /healthz.

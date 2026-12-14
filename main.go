@@ -1,6 +1,6 @@
 // Command tari-faucet runs the Tari testnet faucet HTTP service: it serves
 // a plain HTML form for requesting test Tari, rate limits by address and
-// client IP, and dispenses a fixed test amount via the wallet GRPC daemon
+// client IP, and dispenses test Tari via the wallet GRPC daemon
 // on approval. See internal/faucet for the actual request-handling logic;
 // this file is just flag parsing and dependency wiring.
 //
@@ -19,7 +19,6 @@ import (
 
 	core "github.com/Jagtech-Services/core-go-lib/milieu"
 	"github.com/Jagtech-Services/go-tari-faucet/internal/faucet"
-	"github.com/Jagtech-Services/go-tari-lib/v3/walletGRPC"
 	"github.com/sirupsen/logrus"
 )
 
@@ -48,6 +47,26 @@ func main() {
 	debugEnabledPtr := flag.Bool("debug-enabled", false, "Enable debug logging")
 	flag.Parse()
 
+	config := faucet.Config{
+		DispenseAmount:     *dispenseAmountPtr,
+		MaxDispenseAmount:  *dispenseMaxAmountPtr,
+		RateLimitWindow:    *rateLimitWindowPtr,
+		Ticker:             *tickerPtr,
+		NetworkLabel:       *networkLabelPtr,
+		NetworkNickname:    *networkNicknamePtr,
+		TurnstileEnabled:   *turnstileEnabledPtr,
+		TurnstileSiteKey:   *turnstileSiteKeyPtr,
+		TurnstileSecretKey: *turnstileSecretKeyPtr,
+	}
+	if err := config.Validate(); err != nil {
+		fmt.Fprintln(os.Stderr, "tari-faucet:", err)
+		os.Exit(1)
+	}
+	if *statusPollIntervalPtr <= 0 {
+		fmt.Fprintln(os.Stderr, "tari-faucet: -status-poll-interval must be positive")
+		os.Exit(1)
+	}
+
 	if *psqlServerPtr == "" {
 		fmt.Fprintln(os.Stderr, "tari-faucet: -psql-server (or PSQL_SERVER env var) is required")
 		os.Exit(1)
@@ -63,7 +82,11 @@ func main() {
 		milieu.SetLogLevel(logrus.DebugLevel)
 	}
 
-	walletGRPC.InitWalletGRPC(*walletGRPCAddressPtr)
+	wallet, err := faucet.NewWalletClient(*walletGRPCAddressPtr)
+	if err != nil {
+		milieu.Fatal(fmt.Sprintf("initialize wallet: %v", err))
+	}
+	defer wallet.Close()
 
 	logger := logrus.StandardLogger()
 	if *debugEnabledPtr {
@@ -72,31 +95,14 @@ func main() {
 
 	svc := &faucet.Service{
 		Repo:   faucet.NewPGRepository(milieu.GetRawPGXPool()),
-		Wallet: faucet.GRPCWalletClient{},
+		Wallet: wallet,
 		Clock:  faucet.RealClock{},
-		Config: faucet.Config{
-			DispenseAmount:     *dispenseAmountPtr,
-			MaxDispenseAmount:  *dispenseMaxAmountPtr,
-			RateLimitWindow:    *rateLimitWindowPtr,
-			Ticker:             *tickerPtr,
-			NetworkLabel:       *networkLabelPtr,
-			NetworkNickname:    *networkNicknamePtr,
-			TurnstileEnabled:   *turnstileEnabledPtr,
-			TurnstileSiteKey:   *turnstileSiteKeyPtr,
-			TurnstileSecretKey: *turnstileSecretKeyPtr,
-		},
+		Config: config,
 		Logger: logger,
 	}
 
-	// statusCache holds the last-known wallet balance/connectivity,
-	// refreshed on -status-poll-interval by a background goroutine, so
-	// Handler.Index/Healthz never block a request on a live wallet GRPC
-	// call (WalletClient.GetBalance/GetWalletConnectivity have no
-	// timeout of their own and have been observed in production to
-	// occasionally hang for 10+ seconds over the Tailscale link to the
-	// wallet daemon). main.go has no existing signal-handling shutdown
-	// pattern, so StartPolling just runs for the process lifetime via
-	// context.Background() -- there's nothing to cancel it with today.
+	// The request and health pages read an expiring snapshot. Wallet RPCs
+	// run with independent deadlines in the polling loop.
 	statusCache := faucet.NewStatusCache()
 	statusCache.Logger = logger
 	go statusCache.StartPolling(context.Background(), svc.Wallet, *statusPollIntervalPtr)

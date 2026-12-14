@@ -26,7 +26,7 @@ const honeypotFieldName = "website"
 // repo, just the token values.
 var indexTemplate = template.Must(template.New("index").Funcs(template.FuncMap{
 	"commas": formatWithCommas,
-	"xtm":    formatXTM,
+	"amount": formatAmount,
 	"lower":  strings.ToLower,
 }).Parse(`<!DOCTYPE html>
 <html lang="en">
@@ -157,11 +157,11 @@ var indexTemplate = template.Must(template.New("index").Funcs(template.FuncMap{
 </head>
 <body>
   <h1>{{.NetworkLabel}} {{.Ticker}} Faucet</h1>
-  <p>Enter a {{.NetworkLabel | lower}}{{if .NetworkNickname}} ({{.NetworkNickname}}){{end}} Tari address below to receive a small amount of {{.Ticker}}.{{if gt .MaxDispenseAmount .DispenseAmount}} You'll receive a random amount between {{xtm .DispenseAmount}} and {{xtm .MaxDispenseAmount}}.{{end}}</p>
+  <p>Enter a {{.NetworkLabel | lower}}{{if .NetworkNickname}} ({{.NetworkNickname}}){{end}} Tari address below to receive a small amount of {{.Ticker}}.{{if gt .MaxDispenseAmount .DispenseAmount}} You'll receive a random amount between {{amount .DispenseAmount .Ticker}} and {{amount .MaxDispenseAmount .Ticker}}.{{else if .DispenseAmount}} You'll receive {{amount .DispenseAmount .Ticker}}.{{end}}</p>
 
   <div class="balance">
     <span class="label">Faucet balance</span>
-    <span class="value">{{if .FaucetBalanceErr}}balance unavailable{{else}}{{xtm .FaucetBalance}} (spendable){{end}}</span>
+    <span class="value">{{if .FaucetBalanceErr}}balance unavailable{{else}}{{amount .FaucetBalance .Ticker}} (spendable){{end}}</span>
   </div>
 
   {{if .Message}}
@@ -213,14 +213,7 @@ type indexData struct {
 	// need to remember to set it.
 	NetworkNickname string
 
-	// DispenseAmount and MaxDispenseAmount mirror Service.Config's
-	// fields of the same name, sourced by renderIndex on every call.
-	// DispenseAmount alone is the fixed amount (today's behavior, not
-	// displayed anywhere in the intro paragraph). When
-	// MaxDispenseAmount > DispenseAmount, the intro paragraph adds a
-	// sentence naming the random-range bounds via the xtm template
-	// func; when it's 0 or <= DispenseAmount, the template renders
-	// byte-identically to before this field existed.
+	// Effective range, including a single eligible whole amount. Zero in fixed mode.
 	DispenseAmount    uint64
 	MaxDispenseAmount uint64
 
@@ -269,26 +262,16 @@ func formatWithCommas(n uint64) string {
 // PaymentRecipient work in internally: 1 XTM == 1,000,000 microMinotari.
 const microMinotariPerXTM = 1_000_000
 
-// formatXTM renders a raw microMinotari amount (the atomic unit every
-// internal code path -- Config.DispenseAmount, wallet calls, DB storage,
-// rate-limit math, logging -- continues to use exactly as today) as a
-// human-readable "XTM" display string, e.g. 799178469391 ->
-// "799,178.469391 XTM", or 100000000 -> "100 XTM" when there's no
-// fractional remainder. This is the single shared conversion used by
-// every user-facing string that shows an amount -- callers must not
-// duplicate the div/mod logic.
-//
-// Integer division/modulo is used throughout (never floating point) so
-// the conversion is exact for a money figure: whole is the number of
-// full XTM, frac is the remaining microMinotari, zero-padded to exactly
-// 6 digits (the full atomic-unit precision) before any trailing-zero
-// trimming.
-func formatXTM(n uint64) string {
+// formatAmount keeps all six places of microMinotari precision without floats.
+func formatAmount(n uint64, ticker string) string {
+	if ticker == "" {
+		ticker = "XTM"
+	}
 	whole := n / microMinotariPerXTM
 	frac := n % microMinotariPerXTM
 	if frac == 0 {
-		return formatWithCommas(whole) + " XTM"
+		return formatWithCommas(whole) + " " + ticker
 	}
 	fracStr := strings.TrimRight(fmt.Sprintf("%06d", frac), "0")
-	return formatWithCommas(whole) + "." + fracStr + " XTM"
+	return formatWithCommas(whole) + "." + fracStr + " " + ticker
 }

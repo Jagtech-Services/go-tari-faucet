@@ -80,7 +80,7 @@ func (f *fakeRepo) lockFor(key string) *sync.Mutex {
 // yet finalized) reservation from another concurrent goroutine block
 // too -- the exact mechanism the real bug needed (a placeholder alone
 // with success=false wouldn't have blocked anything).
-func (f *fakeRepo) ReserveDispense(_ context.Context, address, ip string, amount uint64, since, now time.Time) (Reservation, error) {
+func (f *fakeRepo) ReserveDispense(_ context.Context, address, ip string, amount uint64, window time.Duration, currentTime func() time.Time) (Reservation, error) {
 	first, second := address, ip
 	if first > second {
 		first, second = second, first
@@ -102,10 +102,12 @@ func (f *fakeRepo) ReserveDispense(_ context.Context, address, ip string, amount
 		return Reservation{}, f.lastErr
 	}
 
+	now := currentTime()
+	since := now.Add(-window)
 	var latest time.Time
 	var found bool
 	consider := func(t time.Time) {
-		if t.Before(since) {
+		if !t.After(since) {
 			return
 		}
 		if !found || t.After(latest) {
@@ -122,7 +124,10 @@ func (f *fakeRepo) ReserveDispense(_ context.Context, address, ip string, amount
 		if rec.Address != address && rec.IP != ip {
 			continue
 		}
-		if rec.Success || f.pending[rec.ID] {
+		if f.pending[rec.ID] {
+			return Reservation{RateLimited: true, Pending: true}, nil
+		}
+		if rec.Success {
 			consider(rec.CreatedAt)
 		}
 	}
@@ -163,7 +168,7 @@ func (f *fakeRepo) FinalizeDispense(_ context.Context, id int64, success bool, e
 		return f.recordErr
 	}
 	for i := range f.recorded {
-		if f.recorded[i].ID == id {
+		if f.recorded[i].ID == id && f.pending[id] {
 			f.recorded[i].Success = success
 			f.recorded[i].Error = errMsg
 			f.recorded[i].TxID = txID
@@ -197,7 +202,7 @@ type fakeWallet struct {
 	balanceErr      error
 }
 
-func (f *fakeWallet) SendTransactions(transactions []*tari_generated.PaymentRecipient, singleTx bool) (*tari_generated.TransferResponse, error) {
+func (f *fakeWallet) SendTransactions(_ context.Context, transactions []*tari_generated.PaymentRecipient, singleTx bool) (*tari_generated.TransferResponse, error) {
 	f.sentRecipients = append(f.sentRecipients, transactions)
 	f.sentSingleTx = append(f.sentSingleTx, singleTx)
 	if f.sendErr != nil {
@@ -206,14 +211,14 @@ func (f *fakeWallet) SendTransactions(transactions []*tari_generated.PaymentReci
 	return f.sendResp, nil
 }
 
-func (f *fakeWallet) GetWalletConnectivity() (*tari_generated.CheckConnectivityResponse, error) {
+func (f *fakeWallet) GetWalletConnectivity(context.Context) (*tari_generated.CheckConnectivityResponse, error) {
 	if f.connectivityErr != nil {
 		return nil, f.connectivityErr
 	}
 	return f.connectivity, nil
 }
 
-func (f *fakeWallet) GetBalance() (*tari_generated.GetBalanceResponse, error) {
+func (f *fakeWallet) GetBalances(context.Context) (*tari_generated.GetBalanceResponse, error) {
 	if f.balanceErr != nil {
 		return nil, f.balanceErr
 	}
@@ -409,18 +414,15 @@ func TestService_Dispense_AllowsAfterWindowExpires(t *testing.T) {
 		t.Fatalf("first Dispense Outcome = %v, want OutcomeSuccess", first.Outcome)
 	}
 
-	// Exactly at window expiry (base + window) the request should once
-	// again be allowed: LastSuccessfulDispense's "since" boundary is
-	// exclusive going forward in time from the perspective of a fresh
-	// request one full window later.
-	clock.now = base.Add(time.Hour + time.Second)
+	// A retry is allowed at the exact time returned to the caller.
+	clock.now = base.Add(time.Hour)
 	third := svc.Dispense(context.Background(), validAddr, "10.0.0.1")
 	if third.Outcome != OutcomeSuccess {
 		t.Fatalf("Dispense after window expiry Outcome = %v, want OutcomeSuccess (err=%v)", third.Outcome, third.Err)
 	}
 }
 
-func TestService_Dispense_WalletFailureIsRecordedAndReturnsError(t *testing.T) {
+func TestService_Dispense_TransportFailureLeavesReservationPending(t *testing.T) {
 	validAddr := validTestnetAddress(t)
 	repo := &fakeRepo{}
 	wallet := &fakeWallet{sendErr: errors.New("grpc: connection refused")}
@@ -432,11 +434,11 @@ func TestService_Dispense_WalletFailureIsRecordedAndReturnsError(t *testing.T) {
 	}
 
 	result := svc.Dispense(context.Background(), validAddr, "10.0.0.1")
-	if result.Outcome != OutcomeError {
-		t.Fatalf("Outcome = %v, want OutcomeError", result.Outcome)
+	if result.Outcome != OutcomePending || !errors.Is(result.Err, wallet.sendErr) {
+		t.Fatalf("unexpected transport result: %+v", result)
 	}
-	if len(repo.recorded) != 1 || repo.recorded[0].Success {
-		t.Fatalf("expected exactly one failed audit row, got %+v", repo.recorded)
+	if len(repo.recorded) != 1 || !repo.pending[repo.recorded[0].ID] {
+		t.Fatalf("expected one unresolved reservation, got %+v", repo.recorded)
 	}
 }
 
